@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""steamsafe: pick a Steam / non-Steam game with arrow keys and lock its Proton prefix down.
+
+What "locked" means:
+  * the prefix's Z: drive (normally your whole filesystem) is pointed at the game's folder
+  * one drive letter (G:, or the next free one) points only to the game's own folder
+  * you get a fixed Launch Options line that runs the game without any network (no internet, no LAN)
+
+Steam files are never edited: the new Launch Options are printed for you to paste.
+A backup of what was changed is kept in ~/.local/share/steamsafe/backup.json (used by "undo").
+"""
+import curses
+import json
+import os
+import re
+import struct
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+STEAM_ROOTS = [
+    HOME / ".local/share/Steam",
+    HOME / ".steam/steam",
+    HOME / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+]
+BACKUP = HOME / ".local/share/steamsafe/backup.json"
+NET_WRAP = "unshare --user --net --map-current-user"
+
+
+# ---------- VDF parsing ----------
+def parse_text_vdf(text):
+    tokens = re.findall(r'"((?:[^"\\]|\\.)*)"|([{}])', text)
+    stack = [{}]
+    key = None
+    for quoted, brace in tokens:
+        if brace == "{":
+            new = {}
+            stack[-1][key] = new
+            stack.append(new)
+            key = None
+        elif brace == "}":
+            if len(stack) > 1:
+                stack.pop()
+            key = None
+        else:
+            s = quoted.replace('\\\\', '\\').replace('\\"', '"')
+            if key is None:
+                key = s
+            else:
+                stack[-1][key] = s
+                key = None
+    return stack[0]
+
+
+def parse_binary_vdf(data):
+    pos = 0
+
+    def read_cstr():
+        nonlocal pos
+        end = data.index(b"\x00", pos)
+        s = data[pos:end].decode("utf-8", "replace")
+        pos = end + 1
+        return s
+
+    def read_map():
+        nonlocal pos
+        out = {}
+        while pos < len(data):
+            t = data[pos]
+            pos += 1
+            if t == 0x08:
+                return out
+            name = read_cstr()
+            if t == 0x00:
+                out[name] = read_map()
+            elif t == 0x01:
+                out[name] = read_cstr()
+            elif t == 0x02:
+                out[name] = struct.unpack_from("<i", data, pos)[0]
+                pos += 4
+            elif t == 0x07:
+                out[name] = struct.unpack_from("<Q", data, pos)[0]
+                pos += 8
+            else:
+                raise ValueError("unknown vdf type %d" % t)
+        return out
+
+    return read_map()
+
+
+def ci(d, key, default=None):
+    """case-insensitive dict get"""
+    for k, v in d.items():
+        if k.lower() == key.lower():
+            return v
+    return default
+
+
+# ---------- discovery ----------
+def steam_root():
+    for r in STEAM_ROOTS:
+        if (r / "steamapps").is_dir():
+            return r.resolve()
+    return None
+
+
+def library_dirs(root):
+    libs = [root]
+    f = root / "steamapps/libraryfolders.vdf"
+    if f.is_file():
+        try:
+            data = ci(parse_text_vdf(f.read_text(errors="replace")), "libraryfolders", {})
+            for v in data.values():
+                if isinstance(v, dict) and ci(v, "path"):
+                    p = Path(ci(v, "path"))
+                    if p.is_dir() and p.resolve() not in libs:
+                        libs.append(p.resolve())
+        except Exception:
+            pass
+    return libs
+
+
+def user_dirs(root):
+    ud = root / "userdata"
+    return [d for d in sorted(ud.iterdir()) if d.is_dir() and d.name.isdigit()] if ud.is_dir() else []
+
+
+def steam_launch_options(root):
+    opts = {}
+    for u in user_dirs(root):
+        f = u / "config/localconfig.vdf"
+        if not f.is_file():
+            continue
+        try:
+            cfg = parse_text_vdf(f.read_text(errors="replace"))
+            node = cfg
+            for k in ("UserLocalConfigStore", "Software", "Valve", "Steam"):
+                node = ci(node, k, {})
+            apps = ci(node, "apps", {})
+            for appid, v in apps.items():
+                if isinstance(v, dict) and ci(v, "LaunchOptions") is not None:
+                    opts.setdefault(appid, ci(v, "LaunchOptions"))
+        except Exception:
+            pass
+    return opts
+
+
+SKIP_NAMES = re.compile(r"^(Proton|Steam Linux Runtime|Steamworks Common)", re.I)
+
+
+def find_games():
+    root = steam_root()
+    if not root:
+        return None, []
+    games = []
+    lo = steam_launch_options(root)
+    for lib in library_dirs(root):
+        sa = lib / "steamapps"
+        for m in sorted(sa.glob("appmanifest_*.acf")):
+            try:
+                st = ci(parse_text_vdf(m.read_text(errors="replace")), "AppState", {})
+            except Exception:
+                continue
+            appid = str(ci(st, "appid", ""))
+            name = ci(st, "name", appid)
+            if not appid or SKIP_NAMES.match(name):
+                continue
+            games.append({
+                "kind": "Steam",
+                "name": name,
+                "id": appid,
+                "prefix": sa / "compatdata" / appid / "pfx",
+                "gamedir": sa / "common" / ci(st, "installdir", ""),
+                "options": lo.get(appid, ""),
+            })
+    for u in user_dirs(root):
+        f = u / "config/shortcuts.vdf"
+        if not f.is_file():
+            continue
+        try:
+            sc = ci(parse_binary_vdf(f.read_bytes()), "shortcuts", {})
+        except Exception:
+            continue
+        for v in sc.values():
+            if not isinstance(v, dict):
+                continue
+            appid = ci(v, "appid", 0) & 0xFFFFFFFF
+            start = ci(v, "StartDir", "").strip('"')
+            exe = ci(v, "Exe", "").strip('"')
+            gamedir = Path(start) if start else Path(exe).parent
+            games.append({
+                "kind": "Non-Steam",
+                "name": ci(v, "AppName", "?"),
+                "id": str(appid),
+                "prefix": root / "steamapps/compatdata" / str(appid) / "pfx",
+                "gamedir": gamedir,
+                "options": ci(v, "LaunchOptions", ""),
+            })
+    games.sort(key=lambda g: g["name"].lower())
+    return root, games
+
+
+def status(g):
+    dd = g["prefix"] / "dosdevices"
+    if not dd.is_dir():
+        return "no Proton prefix"
+    z = dd / "z:"
+    z_open = z.exists() and os.path.realpath(z) == "/"
+    if not z_open and NET_WRAP in g["options"]:
+        return "LOCKED"
+    if not z_open:
+        return "Z: locked (set launch options!)"
+    return "open"
+
+
+# ---------- planning ----------
+DPATH = re.compile(r"\b([D-Zd-z]):((?:\\\\|\\)[^'\" ]*)")
+
+
+def drive_to_unix(m, dd):
+    """turn a Windows path from the launch options (Z:\\..., or G:\\... from an earlier lock) into a Linux path"""
+    letter = m.group(1).lower()
+    rest = m.group(2).replace("\\\\", "\\").strip("\\").replace("\\", "/")
+    if letter == "z":
+        base = "/"
+    else:
+        link = dd / (letter + ":")
+        if not link.is_symlink():
+            return None
+        base = os.path.realpath(link)
+    return os.path.normpath(os.path.join(base, rest))
+
+
+def plan(g):
+    dd = g["prefix"] / "dosdevices"
+    opts = g["options"] or ""
+    zpaths = [u for u in (drive_to_unix(m, dd) for m in DPATH.finditer(opts)) if u]
+    gamedir = str(g["gamedir"].resolve()) if str(g["gamedir"]) else ""
+    paths = [p for p in [gamedir] + zpaths if p]
+    root = os.path.commonpath(paths) if paths else ""
+    problem = None
+    if not root or root == "/" or str(HOME).startswith(root.rstrip("/") + "/") or root == str(HOME):
+        problem = ("The game's files are not inside one folder below your home folder "
+                   f"(common folder: '{root or '?'}'), so giving it only its own folder is not possible "
+                   "without also exposing your home folder.")
+    # pick drive letter: reuse one already pointing to root, else first free from g
+    letter = None
+    for c in "ghijklmnopqrstuvwxy":
+        link = dd / (c + ":")
+        if link.is_symlink() and os.path.realpath(link) == os.path.realpath(root or "/nonexistent"):
+            letter = c
+            break
+    if not letter:
+        for c in "ghijklmnopqrstuvwxy":
+            if not (dd / (c + ":")).is_symlink() and not (dd / (c + ":")).exists():
+                letter = c
+                break
+
+    def conv(m):
+        unix = drive_to_unix(m, dd)
+        if unix is None:
+            return m.group(0)
+        rel = os.path.relpath(unix, root) if root else unix
+        if rel.startswith(".."):
+            return m.group(0)
+        return letter.upper() + ":\\" + ("" if rel == "." else rel.replace("/", "\\"))
+
+    new = DPATH.sub(conv, opts)
+    if NET_WRAP not in new:
+        if "%command%" in new:
+            new = new.replace("%command%", NET_WRAP + " %command%", 1)
+        else:
+            new = (NET_WRAP + " %command% " + new).strip()
+    return {"root": root, "letter": letter, "new": new, "problem": problem}
+
+
+# ---------- actions ----------
+def load_backup():
+    try:
+        return json.loads(BACKUP.read_text())
+    except Exception:
+        return {}
+
+
+def save_backup(b):
+    BACKUP.parent.mkdir(parents=True, exist_ok=True)
+    BACKUP.write_text(json.dumps(b, indent=2))
+
+
+def ask(q):
+    try:
+        return input(q).strip().lower() in ("y", "yes", "j", "ja")
+    except EOFError:
+        return False
+
+
+def lock(g):
+    dd = g["prefix"] / "dosdevices"
+    p = plan(g)
+    print(f"\n=== {g['name']}  [{g['kind']}, id {g['id']}] ===")
+    print(f"Prefix:        {g['prefix']}")
+    print(f"Game folder:   {g['gamedir']}")
+    if not dd.is_dir():
+        print("\nThis game has no Proton prefix yet. Start it once with Proton, close it, then run steamsafe again.")
+        return
+    if p["problem"]:
+        print("\nCannot lock this game safely:\n  " + p["problem"])
+        return
+    print(f"\nWill do:\n  - point drive Z: at the game folder instead of your whole system\n  - add drive {p['letter'].upper()}: -> {p['root']} (only the game's folder)")
+    print("\nCurrent Launch Options:\n  " + (g["options"] or "(empty)"))
+    print("New Launch Options (no internet, no LAN):\n  " + p["new"])
+    print("\nNote: games that need online login/DRM or multiplayer will not work without network.")
+    if not ask("\nMake sure the game is CLOSED. Apply the drive changes now? [y/N] "):
+        print("Nothing changed.")
+        return
+    z = dd / "z:"
+    if z.is_symlink() or z.exists():
+        z.unlink()
+    z.symlink_to(p["root"])
+    link = dd / (p["letter"] + ":")
+    if not link.is_symlink():
+        link.symlink_to(p["root"])
+    b = load_backup()
+    key = f"{g['kind']}:{g['id']}"
+    b.setdefault(key, {"name": g["name"], "old_options": g["options"], "letter": p["letter"], "dosdevices": str(dd)})
+    save_backup(b)
+    print(f"\nDone. Drives now: {', '.join(sorted(x.name for x in dd.iterdir()))}")
+    print("\nNOW: in Steam right-click the game -> Properties -> General -> Launch Options, replace everything with:\n")
+    print("  " + p["new"] + "\n")
+    print("If the game does not start afterwards, remove the part '" + NET_WRAP + " ' from the Launch Options.")
+
+
+def undo(g):
+    dd = g["prefix"] / "dosdevices"
+    key = f"{g['kind']}:{g['id']}"
+    b = load_backup()
+    info = b.get(key)
+    print(f"\n=== {g['name']} is locked ===")
+    if not ask("Undo (give back Z: access and show the old Launch Options)? [y/N] "):
+        print("Nothing changed.")
+        return
+    z = dd / "z:"
+    if z.is_symlink() or z.exists():
+        z.unlink()
+    z.symlink_to("/")
+    if info:
+        link = dd / (info["letter"] + ":")
+        if link.is_symlink():
+            link.unlink()
+        print("\nDone. Put back these old Launch Options:\n  " + (info["old_options"] or "(empty)"))
+        b.pop(key, None)
+        save_backup(b)
+    else:
+        print("\nZ: restored. No backup of the old Launch Options was found; remove '" + NET_WRAP + " ' from them yourself.")
+
+
+# ---------- menu ----------
+def menu(stdscr, games):
+    curses.curs_set(0)
+    sel, top = 0, 0
+    while True:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        stdscr.addnstr(0, 0, "steamsafe - Up/Down to choose, Enter to select, q to quit", w - 1, curses.A_BOLD)
+        rows = h - 2
+        if sel < top:
+            top = sel
+        if sel >= top + rows:
+            top = sel - rows + 1
+        for i, g in enumerate(games[top:top + rows]):
+            idx = top + i
+            line = f"{g['name'][:40]:40}  {g['kind']:9}  {status(g)}"
+            stdscr.addnstr(i + 2, 0, line, w - 1, curses.A_REVERSE if idx == sel else 0)
+        stdscr.refresh()
+        k = stdscr.getch()
+        if k in (curses.KEY_UP, ord("k")):
+            sel = (sel - 1) % len(games)
+        elif k in (curses.KEY_DOWN, ord("j")):
+            sel = (sel + 1) % len(games)
+        elif k in (curses.KEY_ENTER, 10, 13):
+            return games[sel]
+        elif k == ord("q"):
+            return None
+
+
+def main():
+    root, games = find_games()
+    if root is None:
+        print("Steam folder not found.")
+        return 1
+    if not games:
+        print("No games found.")
+        return 1
+    g = curses.wrapper(menu, games)
+    if not g:
+        return 0
+    if status(g) == "LOCKED":
+        undo(g)
+    else:
+        lock(g)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
